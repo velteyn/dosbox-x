@@ -480,6 +480,7 @@ static Bitu Normal_Loop(void) {
 
                 saved_allow = dosbox_allow_nonrecursive_page_fault;
                 dosbox_allow_nonrecursive_page_fault = true;
+                MCP_TraceInstruction();
                 ret = (*cpudecoder)();
                 dosbox_allow_nonrecursive_page_fault = saved_allow;
 

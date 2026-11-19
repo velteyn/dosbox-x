@@ -32,6 +32,7 @@
 #include "regs.h"
 #include "cpu.h"
 #include "mouse.h"
+#include "mcp_server.h"
 #include "pic.h"
 #include "inout.h"
 #include "int10.h"
@@ -1371,6 +1372,8 @@ void Mouse_ButtonPressed(uint8_t button) {
     mouse.last_pressed_x[button]=(uint16_t)POS_X;
     mouse.last_pressed_y[button]=(uint16_t)POS_Y;
 
+    MCP_NoteButton(mouse.buttons);
+
     /* serial mouse, if connected, also wants to know about it */
     on_mouse_event_for_serial(0,0,mouse.buttons);
 }
@@ -1433,6 +1436,8 @@ void Mouse_ButtonReleased(uint8_t button) {
     mouse.times_released[button]++; 
     mouse.last_released_x[button]=(uint16_t)POS_X;
     mouse.last_released_y[button]=(uint16_t)POS_Y;
+
+    MCP_NoteButton(mouse.buttons);
 
     /* serial mouse, if connected, also wants to know about it */
     on_mouse_event_for_serial(0,0,mouse.buttons);
@@ -1744,6 +1749,7 @@ static Bitu INT33_Handler(void) {
         }
         reg_cx=POS_X;
         reg_dx=POS_Y;
+        MCP_NoteInt33(3, reg_bx, reg_cx, reg_dx);
         mouse.polled = true;
         mouse.first_range_setx = false;
         mouse.first_range_sety = false;

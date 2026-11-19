@@ -19,6 +19,8 @@
 #include "dosbox.h"
 #include "logging.h"
 #include "control.h"
+#include "cpu.h"
+#include "mem.h"
 #include "mapper.h"
 #include "mouse.h"
 #include "hardware.h"
@@ -125,6 +127,90 @@ unsigned long long HashFrame(unsigned int width, unsigned int height,
     hash *= 1099511628211ULL;
     hash ^= height;
     return hash;
+}
+
+/* ------------------------------------------------------------------------ */
+/* instruction trace                                                         */
+/* ------------------------------------------------------------------------ */
+
+namespace {
+
+const unsigned TRACE_CAPACITY = 32768;
+
+struct TraceEntry {
+    unsigned short cs;
+    unsigned int eip;
+    unsigned int eax, ebx, ecx, edx, esi, edi, ebp, esp;
+    unsigned char op[6];
+};
+
+TraceEntry g_trace[TRACE_CAPACITY];
+std::atomic<unsigned> g_trace_pos(0);   /* entries written this capture */
+std::atomic<unsigned> g_trace_budget(0);/* instructions left to record */
+std::atomic<unsigned> g_trace_total(0);
+std::atomic<bool> g_trace_on_poll(false);
+std::atomic<int> g_trace_poll_count(0);
+
+void TraceReset(unsigned budget)
+{
+    g_trace_pos.store(0);
+    g_trace_total.store(0);
+    g_trace_budget.store(budget);
+}
+
+void TraceAppend(unsigned short cs, unsigned int eip,
+                 unsigned int eax, unsigned int ebx, unsigned int ecx,
+                 unsigned int edx, unsigned int esi, unsigned int edi,
+                 unsigned int ebp, unsigned int esp)
+{
+    const unsigned pos = g_trace_pos.load(std::memory_order_relaxed);
+    if (pos >= TRACE_CAPACITY) return;
+    TraceEntry &entry = g_trace[pos];
+    entry.cs = cs;
+    entry.eip = eip;
+    entry.eax = eax; entry.ebx = ebx; entry.ecx = ecx; entry.edx = edx;
+    entry.esi = esi; entry.edi = edi; entry.ebp = ebp; entry.esp = esp;
+    g_trace_pos.store(pos + 1, std::memory_order_relaxed);
+    g_trace_total.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace
+
+/* Called from the emulation loop before each instruction. The normal core
+ * executes one instruction per call, so this is a true instruction trace. */
+void TraceInstructionInternal(void)
+{
+    if (g_trace_budget.load(std::memory_order_relaxed) == 0) return;
+    TraceAppend(SegValue(cs), reg_eip, reg_eax, reg_ebx, reg_ecx, reg_edx,
+                reg_esi, reg_edi, reg_ebp, reg_esp);
+    const unsigned pos = g_trace_pos.load(std::memory_order_relaxed);
+    if (pos > 0 && pos <= TRACE_CAPACITY) {
+        TraceEntry &entry = g_trace[pos - 1];
+        const PhysPt base = (PhysPt)(SegPhys(cs) + (uint64_t)reg_eip);
+        for (int i = 0; i < 6; ++i) {
+            try { entry.op[i] = mem_readb((PhysPt)(base + (unsigned)i)); }
+            catch (...) { entry.op[i] = 0; }
+        }
+    }
+    g_trace_budget.fetch_sub(1, std::memory_order_relaxed);
+}
+
+/* Called from the INT 33h handler. A marker entry records what the handler is
+ * about to return, so the trace shows the value the guest will read. */
+void NoteButtonInternal(int buttons)
+{
+    if (g_trace_budget.load(std::memory_order_relaxed) == 0) return;
+    TraceAppend(0xF00E, (unsigned)buttons, 0, (unsigned)buttons, 0, 0, 0, 0, 0, 0);
+}
+
+void NoteInt33Internal(int fn, int bx, int cx, int dx)
+{
+    if (fn == 3 && g_trace_on_poll.exchange(false)) {
+        const int count = g_trace_poll_count.load();
+        TraceReset(count > 0 ? (unsigned)count : 512u);
+        TraceAppend(0xF00D, 3, 3, (unsigned)(bx & 0xFFFF),
+                    (unsigned)(cx & 0xFFFF), (unsigned)(dx & 0xFFFF), 0, 0, 0, 0);
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -602,6 +688,52 @@ JsonValue ToolList()
         tools.array.push_back(ToolDefinition("status",
             "Report emulator, screen and mouse state.", props, required));
     }
+    {
+        JsonValue props = Obj();
+        props.object["instructions"] = SchemaProperty("integer",
+            "Instructions to record (default 512)");
+        JsonValue required = Arr();
+        tools.array.push_back(ToolDefinition("trace_start",
+            "Start recording guest instructions now (use core=normal).",
+            props, required));
+    }
+    {
+        JsonValue props = Obj();
+        props.object["instructions"] = SchemaProperty("integer",
+            "Instructions to record after the poll (default 512)");
+        JsonValue required = Arr();
+        tools.array.push_back(ToolDefinition("trace_on_poll",
+            "Record instructions immediately after the next INT 33h function 3, "
+            "with a marker holding the registers the handler returned.",
+            props, required));
+    }
+    {
+        JsonValue props = Obj();
+        props.object["count"] = SchemaProperty("integer",
+            "Maximum entries to return (default 256)");
+        JsonValue required = Arr();
+        tools.array.push_back(ToolDefinition("trace_read",
+            "Return the recorded instructions.", props, required));
+    }
+    {
+        JsonValue props = Obj();
+        props.object["address"] = SchemaProperty("integer", "Linear address");
+        props.object["length"] = SchemaProperty("integer", "Bytes (max 4096)");
+        JsonValue required = Arr();
+        required.array.push_back(Str("address"));
+        tools.array.push_back(ToolDefinition("mem_read",
+            "Read guest linear memory as hex.", props, required));
+    }
+    {
+        JsonValue props = Obj();
+        props.object["address"] = SchemaProperty("integer", "Linear address");
+        props.object["bytes"] = SchemaProperty("string", "Hex byte string");
+        JsonValue required = Arr();
+        required.array.push_back(Str("address"));
+        required.array.push_back(Str("bytes"));
+        tools.array.push_back(ToolDefinition("mem_write",
+            "Write guest linear memory.", props, required));
+    }
 
     return tools;
 }
@@ -790,6 +922,115 @@ ToolOutcome RunTool(const std::string &name, const JsonValue &args,
         return out;
     }
 
+    if (name == "trace_start") {
+        int count = (int)NumberArg(args, "instructions", 512);
+        if (count < 1) count = 1;
+        if (count > 32768) count = 32768;
+        TraceReset((unsigned)count);
+        out.payload.object["instructions"] = Num(count);
+        return out;
+    }
+
+    if (name == "trace_on_poll") {
+        int count = (int)NumberArg(args, "instructions", 512);
+        if (count < 1) count = 1;
+        if (count > 32768) count = 32768;
+        g_trace_poll_count.store(count);
+        g_trace_on_poll.store(true);
+        out.payload.object["armed"] = Boolean(true);
+        out.payload.object["instructions"] = Num(count);
+        return out;
+    }
+
+    if (name == "trace_read") {
+        int count = (int)NumberArg(args, "count", 256);
+        if (count < 1) count = 1;
+        const unsigned available = g_trace_pos.load();
+        unsigned start = 0;
+        if ((unsigned)count < available) start = available - (unsigned)count;
+        JsonValue entries = Arr();
+        for (unsigned i = start; i < available; ++i) {
+            const TraceEntry &e = g_trace[i];
+            JsonValue item = Obj();
+            item.object["cs"] = Num(e.cs);
+            item.object["eip"] = Num(e.eip);
+            item.object["eax"] = Num(e.eax);
+            item.object["ebx"] = Num(e.ebx);
+            item.object["ecx"] = Num(e.ecx);
+            item.object["edx"] = Num(e.edx);
+            item.object["esi"] = Num(e.esi);
+            item.object["edi"] = Num(e.edi);
+            item.object["ebp"] = Num(e.ebp);
+            item.object["esp"] = Num(e.esp);
+            {
+                static const char digits[] = "0123456789abcdef";
+                std::string op;
+                for (int k = 0; k < 6; ++k) {
+                    op.push_back(digits[e.op[k] >> 4]);
+                    op.push_back(digits[e.op[k] & 0xF]);
+                }
+                item.object["op"] = Str(op);
+            }
+            if (e.cs == 0xF00D) item.object["marker"] = Boolean(true);
+            entries.array.push_back(item);
+        }
+        out.payload.object["entries"] = entries;
+        out.payload.object["count"] = Num((long long)entries.array.size());
+        return out;
+    }
+
+    if (name == "mem_read") {
+        unsigned long long address = (unsigned long long)NumberArg(args, "address", 0);
+        int length = (int)NumberArg(args, "length", 64);
+        if (length < 1) length = 1;
+        if (length > 4096) length = 4096;
+        std::string hex;
+        hex.reserve((size_t)length * 2);
+        for (int i = 0; i < length; ++i) {
+            unsigned char value = 0;
+            try {
+                value = mem_readb((LinearPt)(address + (unsigned)i));
+            } catch (...) {
+                value = 0;
+            }
+            static const char digits[] = "0123456789abcdef";
+            hex.push_back(digits[value >> 4]);
+            hex.push_back(digits[value & 0xF]);
+        }
+        out.payload.object["address"] = Num((long long)address);
+        out.payload.object["length"] = Num(length);
+        out.payload.object["hex"] = Str(hex);
+        return out;
+    }
+
+    if (name == "mem_write") {
+        unsigned long long address = (unsigned long long)NumberArg(args, "address", 0);
+        std::string hex = StringArg(args, "bytes");
+        if (hex.size() % 2 != 0 || hex.empty()) {
+            out.error = true;
+            out.payload.object["error"] = Str("bytes must be an even-length hex string");
+            return out;
+        }
+        for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+            char pair[3] = { hex[i], hex[i + 1], 0 };
+            unsigned int value = 0;
+            if (sscanf(pair, "%2x", &value) != 1) {
+                out.error = true;
+                out.payload.object["error"] = Str("invalid hex byte");
+                return out;
+            }
+            try {
+                mem_writeb((LinearPt)(address + i / 2), (uint8_t)value);
+            } catch (...) {
+                out.error = true;
+                out.payload.object["error"] = Str("write fault");
+                return out;
+            }
+        }
+        out.payload.object["written"] = Num((long long)(hex.size() / 2));
+        return out;
+    }
+
     if (name == "status") {
         bool paused = false;
         RunOnEmulationThread([&paused]() { paused = DOSBox_Paused(); }, 2000);
@@ -811,6 +1052,8 @@ ToolOutcome RunTool(const std::string &name, const JsonValue &args,
 
         out.payload.object["paused"] = Boolean(paused);
         out.payload.object["frames"] = Num((long long)g_frame_counter.load());
+        out.payload.object["code_base"] = Num((long long)SegPhys(cs));
+        out.payload.object["data_base"] = Num((long long)SegPhys(ds));
         out.payload.object["screen_width"] = Num((long long)g_frame_width.load());
         out.payload.object["screen_height"] = Num((long long)g_frame_height.load());
         JsonValue mouse = Obj();
@@ -1034,6 +1277,22 @@ void AcceptLoop()
 /* ------------------------------------------------------------------------ */
 /* public API                                                                */
 /* ------------------------------------------------------------------------ */
+
+/* Public entry points, outside the anonymous namespace. */
+void MCP_TraceInstruction(void)
+{
+    TraceInstructionInternal();
+}
+
+void MCP_NoteInt33(int fn, int bx, int cx, int dx)
+{
+    NoteInt33Internal(fn, bx, cx, dx);
+}
+
+void MCP_NoteButton(int buttons)
+{
+    NoteButtonInternal(buttons);
+}
 
 void MCP_Poll(void)
 {

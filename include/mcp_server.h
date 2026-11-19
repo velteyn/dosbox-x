@@ -26,6 +26,12 @@ bool MCP_IsRunning(void);
 /* Renderer -> server. Records that a frame was produced and, while a client
  * is waiting for the picture to settle, a hash of its pixels. */
 bool MCP_WantsFrameHash(void);
+
+/* Instruction trace. Called from the emulation loop before each instruction
+ * and from the INT 33h handler when a poll happens. */
+void MCP_TraceInstruction(void);
+void MCP_NoteInt33(int fn,int bx,int cx,int dx);
+void MCP_NoteButton(int buttons);
 void MCP_NotifyFrame(unsigned int width,unsigned int height,
                      unsigned int pitch,const unsigned char *data);
 
