@@ -27,6 +27,7 @@
 #include "logging.h"
 #include "video.h"
 #include "render.h"
+#include "mcp_server.h"
 #include "setup.h"
 #include "control.h"
 #include "mapper.h"
@@ -488,6 +489,8 @@ void RENDER_EndUpdate( bool abort ) {
         GFX_EndUpdate(nullptr);
     }
     else {
+        MCP_NotifyFrame(render.src.width, render.src.height,
+                        render.scale.cachePitch, scalerSourceCacheBuffer);
         if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE|CAPTURE_VIDEO))) {
             Bitu pitch, flags;
             flags = 0;

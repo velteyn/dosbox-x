@@ -52,6 +52,7 @@
 #include <ctime>
 #include <unistd.h>
 #include "dosbox.h"
+#include "mcp_server.h"
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "agent/agent_bridge.h"
 #endif // defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
@@ -469,6 +470,7 @@ static Bitu Normal_Loop(void) {
 
     try {
         while (1) {
+            MCP_Poll();
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
             dosbox_agent::AGENT_BridgePump();
 #endif

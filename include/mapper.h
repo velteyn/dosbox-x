@@ -48,6 +48,9 @@ void MAPPER_CheckEvent(SDL_Event *);
 std::string mapper_event_keybind_string(const std::string &x);
 std::map<std::string, std::string> get_event_map();
 
+/* Deliver a key event by mapper name ("return", "lctrl", "f10"). */
+bool MAPPER_InjectKey(const char *name,bool pressed);
+
 #define MMOD1 0x1
 #define MMOD2 0x2
 #define MMOD3 0x4

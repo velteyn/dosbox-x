@@ -1634,6 +1634,7 @@ src/monitor/Makefile
 src/output/Makefile
 src/output/direct3d/Makefile
 src/agent/Makefile
+src/mcp/Makefile
 src/builtin/Makefile
 src/misc/Makefile
 src/shell/Makefile

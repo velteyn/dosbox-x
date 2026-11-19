@@ -1,4 +1,5 @@
-#if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
+/* The JSON/JSON-RPC helpers are shared: the MCP control server uses them
+ * whether or not the debugger agent is built in. */
 #include "agent/agent_protocol.h"
 
 #include <cerrno>
@@ -808,4 +809,3 @@ std::string AGENT_MakeJsonRpcError(const JsonValue& id,
 }
 
 } // namespace dosbox_agent
-#endif // defined(C_DEBUG) && defined(C_DOSBOX_AGENT)

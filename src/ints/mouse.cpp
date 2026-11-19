@@ -139,6 +139,11 @@ void MOUSE_Unsetup_BIOS(void) {
 
 static uint16_t ps2cbseg,ps2cbofs;
 static bool useps2callback,ps2callbackinit;
+static unsigned long int33_total_calls = 0;
+static unsigned long int33_poll_calls = 0;
+static unsigned long int33_callback_calls = 0;
+static unsigned long int33_fn_calls[256];
+static unsigned long int33_polls_pressed = 0;
 static RealPt ps2_callback,uir_callback;
 static uint8_t aux_pkt[4];
 static uint8_t aux_pkt_len = 0;
@@ -986,6 +991,105 @@ void Mouse_CursorMoved(float xrel,float yrel,float x,float y,bool emulate) {
     Mouse_AddEvent(MOUSE_HAS_MOVED);
 }
 
+void Mouse_InjectPosition(int x,int y,int width,int height) {
+    if (width < 2) width = 2;
+    if (height < 2) height = 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= width) x = width - 1;
+    if (y >= height) y = height - 1;
+
+    /* The guest may not have set an explicit range yet, and a game in
+     * protected mode never takes the normalized path in Mouse_CursorMoved.
+     * Map to whatever range is known, then let the guest read mouse.x/y. */
+    int16_t max_x = mouse.max_x;
+    int16_t max_y = mouse.max_y;
+    if (max_x <= 0) max_x = mouse.max_screen_x > 0 ? mouse.max_screen_x : (int16_t)(width - 1);
+    if (max_y <= 0) max_y = mouse.max_screen_y > 0 ? mouse.max_screen_y : (int16_t)(height - 1);
+
+    const float fx = (float)x / (float)(width - 1);
+    const float fy = (float)y / (float)(height - 1);
+
+    const float target_x = mouse.min_x + fx * (float)(max_x - mouse.min_x);
+    const float target_y = mouse.min_y + fy * (float)(max_y - mouse.min_y);
+
+    /* Plenty of DOS GUIs do not read the absolute position at all: they read
+     * the relative motion counters (INT 33h function 0x0B) and maintain their
+     * own cursor. A real mouse feeds those counters incrementally, so do the
+     * same here rather than teleporting: accumulate the delta into the mickey
+     * counters the driver reports, then publish the new absolute position. */
+    const float delta_x = target_x - mouse.x;
+    const float delta_y = target_y - mouse.y;
+
+    if (delta_x != 0.0f) {
+        mouse.mickey_accum_x += delta_x * mouse.mickeysPerPixel_x;
+        if (fabsf(mouse.mickey_accum_x) >= (float)mickey_threshold) {
+            const float whole = truncf(mouse.mickey_accum_x);
+            mouse.mickey_x += (int32_t)whole;
+            mouse.mickey_accum_x -= whole;
+        }
+    }
+    if (delta_y != 0.0f) {
+        mouse.mickey_accum_y += delta_y * mouse.mickeysPerPixel_y;
+        if (fabsf(mouse.mickey_accum_y) >= (float)mickey_threshold) {
+            const float whole = truncf(mouse.mickey_accum_y);
+            mouse.mickey_y += (int32_t)whole;
+            mouse.mickey_accum_y -= whole;
+        }
+    }
+
+    /* Keep the counters in the 16-bit range the driver reports, the same way
+     * Mouse_CursorMoved does for host motion. */
+    if (mouse.mickey_x >= 32768) mouse.mickey_x -= 65536;
+    else if (mouse.mickey_x <= -32769) mouse.mickey_x += 65536;
+    if (mouse.mickey_y >= 32768) mouse.mickey_y -= 65536;
+    else if (mouse.mickey_y <= -32769) mouse.mickey_y += 65536;
+
+    mouse.x = target_x;
+    mouse.y = target_y;
+
+    if (mouse.x < mouse.min_x) mouse.x = mouse.min_x;
+    if (mouse.y < mouse.min_y) mouse.y = mouse.min_y;
+    if (mouse.x > max_x) mouse.x = max_x;
+    if (mouse.y > max_y) mouse.y = max_y;
+
+    Mouse_AddEvent(MOUSE_HAS_MOVED);
+}
+
+void Mouse_InjectButton(uint8_t button,bool pressed) {
+    if (pressed) Mouse_ButtonPressed(button);
+    else Mouse_ButtonReleased(button);
+}
+
+void Mouse_GetInjectedState(int *x,int *y,int *buttons,int *max_x,int *max_y) {
+    if (x != NULL) *x = (int)mouse.x;
+    if (y != NULL) *y = (int)mouse.y;
+    if (buttons != NULL) *buttons = (int)mouse.buttons;
+    if (max_x != NULL) *max_x = (int)mouse.max_x;
+    if (max_y != NULL) *max_y = (int)mouse.max_y;
+}
+
+void Mouse_GetCallStats(unsigned long *total,unsigned long *polls,unsigned long *callbacks) {
+    if (total != NULL) *total = int33_total_calls;
+    if (polls != NULL) *polls = int33_poll_calls;
+    if (callbacks != NULL) *callbacks = int33_callback_calls;
+}
+
+unsigned long Mouse_GetPressedPolls(void) { return int33_polls_pressed; }
+
+void Mouse_GetRuntimeState(int *locked,int *aux,int *ps2,int *events,long *mickey_x,long *mickey_y) {
+    if (locked != NULL) *locked = MOUSE_IsLocked() ? 1 : 0;
+    if (aux != NULL) *aux = KEYBOARD_AUX_Active();
+    if (ps2 != NULL) *ps2 = useps2callback ? 1 : 0;
+    if (events != NULL) *events = (int)mouse.events;
+    if (mickey_x != NULL) *mickey_x = (long)mouse.mickey_x;
+    if (mickey_y != NULL) *mickey_y = (long)mouse.mickey_y;
+}
+
+void Mouse_GetCallProfile(unsigned long *counts) {
+    for (int i = 0; i < 256; ++i) counts[i] = int33_fn_calls[i];
+}
+
 uint8_t Mouse_GetButtonState(void) {
     return mouse.buttons;
 }
@@ -1594,7 +1698,20 @@ void Mouse_Read_Motion_Data() {
 
 // Reference: http://www.ctyme.com/intr/int-33.htm
 static Bitu INT33_Handler(void) {
+    int33_total_calls++;
+    int33_fn_calls[reg_ax & 0xFF]++;
 //  LOG(LOG_MOUSE,LOG_NORMAL)("MOUSE: %04X %X %X %d %d",reg_ax,reg_bx,reg_cx,POS_X,POS_Y);
+    switch (reg_ax) {
+    case 0x03:  /* MS MOUSE v1.0+ - RETURN POSITION AND BUTTON STATUS */
+        int33_poll_calls++;
+        if (mouse.buttons != 0) int33_polls_pressed++;
+        break;
+    case 0x0C:  /* MS MOUSE - DEFINE INTERRUPT SUBROUTINE PARAMETERS */
+        int33_callback_calls++;
+        break;
+    default:
+        break;
+    }
     switch (reg_ax) {
     case 0x00:  /* MS MOUSE - RESET DRIVER AND READ STATUS */
         Mouse_ResetHardware();

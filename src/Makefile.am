@@ -5,7 +5,7 @@ if EMSCRIPTEN
 dosbox_x_LDFLAGS = -s DEFAULT_LIBRARY_FUNCS_TO_INCLUDE=['$$ERRNO_CODES'] 
 endif
 
-SUBDIRS = cpu debug dos fpu monitor gui hardware libs ints misc shell builtin platform aviwriter output agent
+SUBDIRS = cpu debug dos fpu monitor gui hardware libs ints misc shell builtin platform aviwriter output agent mcp
 
 bin_PROGRAMS = dosbox-x
 
@@ -29,7 +29,7 @@ endif
 	$(WINDRES) -o $@ $<
 
 dosbox_x_SOURCES = dosbox.cpp $(ico_stuff)
-dosbox_x_LDADD = debug/libdebug.a dos/libdos.a shell/libshell.a builtin/libbuiltin.a \
+dosbox_x_LDADD = mcp/libmcp.a debug/libdebug.a dos/libdos.a shell/libshell.a builtin/libbuiltin.a \
                ints/libints.a hardware/serialport/libserial.a hardware/parport/libparallel.a \
                libs/passthroughio/libpassthroughio.a gui/libgui.a monitor/libmonitor.a libs/gui_tk/libgui_tk.a hardware/libhardware.a \
 	       cpu/libcpu.a hardware/reSID/libresid.a fpu/libfpu.a gui/libgui.a \

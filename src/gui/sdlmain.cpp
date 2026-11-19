@@ -152,6 +152,7 @@ char* revert_escape_newlines(const char* aMessage);
 #include "bitop.h"
 #include "ptrop.h"
 #include "mapper.h"
+#include "mcp_server.h"
 #include "sdlmain.h"
 #include "zipfile.h"
 #include "glidedef.h"
@@ -7485,6 +7486,7 @@ bool DOSBOX_parse_argv() {
             fprintf(stderr,"  -erasemapper (or -resetmapper)          Erase loaded mapper file (or user mapper file and exit)\n");
             fprintf(stderr,"  -opencaptures <param>                   Launch captures\n");
             fprintf(stderr,"  -opensaves <param>                      Launch saves\n");
+            fprintf(stderr,"  -mcp [[host:]port]                      Start the MCP control server (default port 8386)\n");
             fprintf(stderr,"  -startui, -startgui, -starttool         Start DOSBox-X with GUI configuration tool\n");
             fprintf(stderr,"  -startmapper                            Start DOSBox-X with the mapper editor\n");
             fprintf(stderr,"  -promptfolder                           Prompt for the working directory when DOSBox-X starts\n");
@@ -7737,6 +7739,9 @@ bool DOSBOX_parse_argv() {
                 return false;
 #endif
 	    }
+        }
+        else if (optname == "mcp") {
+            if (!control->cmdline->NextOptArgv(control->opt_mcp)) return false;
         }
         else if (optname == "eraseconf") {
             control->opt_eraseconf = true;
@@ -9804,6 +9809,8 @@ int main(int argc, char* argv[]) SDL_MAIN_NOEXCEPT {
         if (control->opt_opensaves.length() != 0)
             launchsaves(control->opt_opensaves);
 
+        MCP_Init(control->opt_mcp);
+
         {
 #if defined(WIN32) && !defined(C_SDL2)
             Section_prop *sec = static_cast<Section_prop *>(control->GetSection("dosbox"));
@@ -10798,6 +10805,7 @@ fresh_boot:
         agent_server.Stop();
         dosbox_agent::AGENT_BridgeShutdown();
 #endif
+        MCP_Shutdown();
 
         LOG::Exit();
 

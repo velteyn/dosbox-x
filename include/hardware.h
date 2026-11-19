@@ -54,6 +54,11 @@ void CAPTURE_AddWave(uint32_t freq, uint32_t len, int16_t * data);
 #define CAPTURE_FLAG_DBLH	0x2
 #define CAPTURE_FLAG_NOCHANGE   0x4
 void CAPTURE_AddImage(Bitu width, Bitu height, Bitu bpp, Bitu pitch, Bitu flags, float fps, uint8_t * data, uint8_t * pal);
+
+/* Control-server screenshots: write the next rendered frame to an exact path.
+ * Request on the emulation thread, wait from any other thread. */
+bool CAPTURE_RequestScreenShot(const char *path);
+bool CAPTURE_WaitScreenShot(int timeout_ms);
 void CAPTURE_AddMidi(bool sysex, Bitu len, uint8_t * data);
 void CAPTURE_VideoStart();
 void CAPTURE_VideoStop();

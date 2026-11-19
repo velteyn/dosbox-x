@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <limits.h>
 #include <vector>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
 
 #include "bitmapinfoheader.h"
 #include "dosbox.h"
@@ -807,6 +811,42 @@ static inline unsigned long math_gcd_png_uint_32(const png_uint_32 a,const png_u
 }
 #endif
 
+/* A screenshot requested through the control server is written to an exact
+ * path instead of the capture directory, and the requester waits for the
+ * renderer to produce the frame rather than for a file to appear by luck. */
+static std::mutex capture_request_mutex;
+static std::condition_variable capture_request_cv;
+static std::string capture_request_path;
+static bool capture_request_pending = false;
+static bool capture_request_finished = false;
+static bool capture_request_ok = false;
+
+bool CAPTURE_RequestScreenShot(const char *path) {
+    if (path == NULL || *path == '\0') return false;
+    std::lock_guard<std::mutex> lock(capture_request_mutex);
+    if (capture_request_pending) return false;
+    capture_request_path = path;
+    capture_request_pending = true;
+    capture_request_finished = false;
+    capture_request_ok = false;
+    CaptureState |= CAPTURE_IMAGE;
+    return true;
+}
+
+bool CAPTURE_WaitScreenShot(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(capture_request_mutex);
+    const bool finished = capture_request_cv.wait_for(
+        lock, std::chrono::milliseconds(timeout_ms),
+        []() { return capture_request_finished; });
+    if (!finished) {
+        /* Give up cleanly so a later request is not blocked forever. */
+        capture_request_pending = false;
+        capture_request_path.clear();
+        return false;
+    }
+    return capture_request_ok;
+}
+
 void CAPTURE_AddImage(Bitu width, Bitu height, Bitu bpp, Bitu pitch, Bitu flags, float fps, uint8_t * data, uint8_t * pal) {
 #if (C_SSHOT)
 	Bitu i;
@@ -820,13 +860,35 @@ void CAPTURE_AddImage(Bitu width, Bitu height, Bitu bpp, Bitu pitch, Bitu flags,
 		width *= 2;
 
 	if (CaptureState & CAPTURE_IMAGE) {
+		/* Completes the control-server request on every exit path, including
+		 * the error gotos below, so a waiting client never hangs. */
+		struct RequestCompletion {
+			bool active;
+			bool ok;
+			RequestCompletion() : active(false), ok(false) {}
+			~RequestCompletion() {
+				if (!active) return;
+				std::lock_guard<std::mutex> lock(capture_request_mutex);
+				capture_request_pending = false;
+				capture_request_finished = true;
+				capture_request_ok = ok;
+				capture_request_cv.notify_all();
+			}
+		} request;
+		std::string request_path;
+		{
+			std::lock_guard<std::mutex> lock(capture_request_mutex);
+			if (capture_request_pending) request_path = capture_request_path;
+		}
+		request.active = !request_path.empty();
+
 		png_structp png_ptr;
 		png_infop info_ptr;
 		png_color palette[256];
 
 		CaptureState &= ~((unsigned int)CAPTURE_IMAGE);
 		/* Open the actual file */
-		FILE * fp=OpenCaptureFile("Screenshot",".png");
+		FILE * fp=request.active ? fopen(request_path.c_str(),"wb") : OpenCaptureFile("Screenshot",".png");
 		if (!fp) goto skip_shot;
 		/* First try to allocate the png structures */
 		png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL,NULL, NULL);
@@ -985,7 +1047,8 @@ void CAPTURE_AddImage(Bitu width, Bitu height, Bitu bpp, Bitu pitch, Bitu flags,
 		png_destroy_write_struct(&png_ptr, &info_ptr);
 		/*close file*/
 		fclose(fp);
-		if (show_recorded_filename && pathscr.size()) systemmessagebox("Recording completed",("Saved screenshot to the file:\n\n"+pathscr).c_str(),"ok", "info", 1);
+		request.ok = true;
+		if (!request.active && show_recorded_filename && pathscr.size()) systemmessagebox("Recording completed",("Saved screenshot to the file:\n\n"+pathscr).c_str(),"ok", "info", 1);
 
 	}
 	pathscr = "";

@@ -5686,6 +5686,17 @@ void MAPPER_AutoType(std::vector<std::string> &sequence, const uint32_t wait_ms,
 #endif
 }
 
+/* Deliver one key event directly through the mapper, by name ("return",
+ * "lctrl", "f10"). This is the same path a physical key takes, so the guest
+ * sees ordinary scancodes rather than anything synthetic. */
+bool MAPPER_InjectKey(const char *name,bool pressed) {
+    if (name == NULL || *name == 0) return false;
+    CEvent *event = get_mapper_event_by_name(std::string("key_") + name);
+    if (event == NULL) return false;
+    event->Active(pressed);
+    return true;
+}
+
 void MAPPER_Init(void) {
     LOG(LOG_MISC,LOG_DEBUG)("Initializing DOSBox-X mapper");
 

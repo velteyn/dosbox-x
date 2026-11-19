@@ -44,6 +44,17 @@ void Mouse_ButtonPressed(uint8_t button);
 void Mouse_ButtonReleased(uint8_t button);
 void Mouse_WheelMoved(int32_t scroll);
 
+/* Control-server input. These are the same entry points real input uses,
+ * exposed so an automated client can deliver a press and a release as two
+ * distinct guest states instead of one host-level click. */
+void Mouse_InjectPosition(int x,int y,int width,int height);
+void Mouse_InjectButton(uint8_t button,bool pressed);
+void Mouse_GetInjectedState(int *x,int *y,int *buttons,int *max_x,int *max_y);
+void Mouse_GetCallStats(unsigned long *total,unsigned long *polls,unsigned long *callbacks);
+void Mouse_GetCallProfile(unsigned long *counts);
+unsigned long Mouse_GetPressedPolls(void);
+void Mouse_GetRuntimeState(int *locked,int *aux,int *ps2,int *events,long *mickey_x,long *mickey_y);
+
 void Mouse_AutoLock(bool enable);
 bool Mouse_IsLocked();
 void Mouse_BeforeNewVideoMode(bool setmode);
