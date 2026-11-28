@@ -1195,8 +1195,14 @@ bool DEBUG_AgentCreateExecutionBreakpoint(uint16_t seg, uint32_t off, bool once,
 	if (handle == nullptr || GetAddress(seg,off) == mem_no_address)
 		return false;
 	CBreakpoint* breakpoint = CBreakpoint::AddBreakpoint(seg,off,once);
+	if (breakpoint == nullptr)
+		return false;
+	// AddBreakpoint hands back an inactive breakpoint and the debugger's RUN
+	// does not activate the list, so an execution breakpoint created through
+	// the agent would never be compared against the instruction pointer.
+	CBreakpoint::ActivateBreakpoints();
 	*handle = reinterpret_cast<uintptr_t>(breakpoint);
-	return breakpoint != nullptr;
+	return true;
 }
 
 bool DEBUG_AgentCreateMemoryBreakpoint(uint16_t seg,
