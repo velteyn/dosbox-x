@@ -86,6 +86,15 @@ public:
                             const std::vector<std::string>& arguments,
                             const std::string& workdir,
                             std::string* error) const;
+    // Split launch: PrepareTarget validates and mounts (returns quickly, so a
+    // failure can be reported before the session is declared running), while
+    // LaunchTarget calls the shell and, for a DOS program, does not return
+    // until the target exits.
+    bool PrepareTarget(const std::string& workdir, std::string* error) const;
+    bool LaunchTarget(const std::string& command,
+                      const std::vector<std::string>& arguments,
+                      bool debug_entry,
+                      std::string* error) const;
     bool GetRegisters(RegisterSnapshot* registers, std::string* error) const;
     bool Step(StepMode mode, bool* continued, std::string* error) const;
     bool ReadMemory(const MemoryAddress& address,

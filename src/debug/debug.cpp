@@ -650,7 +650,7 @@ public:
 	void					SetInt			(uint8_t _intNr, uint16_t ah, uint16_t al)	{ intNr = _intNr; ahValue = ah; alValue = al; type = BKPNT_INTERRUPT; };
 	void					SetOnce			(bool _once)				{ once = _once; };
 	void					SetType			(EBreakpoint _type)			{ type = _type; };
-	void					SetValue		(uint8_t value)				{ ahValue = value; };
+	void					SetValue		(uint8_t value)				{ ahValue = value; value_known = true; };
 	void					SetOther		(uint8_t other)				{ alValue = other; };	
 
 	bool					IsActive		(void)						{ return active; };
@@ -663,6 +663,7 @@ public:
 	uint32_t					GetOffset		(void)						{ return offset; };
 	uint8_t					GetIntNr		(void)						{ return intNr; };
 	uint16_t					GetValue		(void)						{ return ahValue; };
+	bool ValueKnown (void) { return value_known; };
 	uint16_t					GetOther		(void)						{ return alValue; };
 
 	// statics
@@ -697,6 +698,7 @@ private:
 	// Int
 	uint8_t		intNr;
 	uint16_t		ahValue;
+	bool value_known;
 	uint16_t		alValue;
 	// Shared
 	bool		active;
@@ -713,7 +715,7 @@ CBreakpoint::CBreakpoint(void):type(BKPNT_UNKNOWN),location(0),
 #if !C_HEAVY_DEBUG
 oldData(0xCC),
 #endif
-segment(0),offset(0),intNr(0),ahValue(0),alValue(0),active(false),once(false) { }
+segment(0),offset(0),intNr(0),ahValue(0),value_known(false),alValue(0),active(false),once(false) { }
 
 void CBreakpoint::Activate(bool _active)
 {
@@ -861,10 +863,23 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 				}
 
 				Bitu address; 
-				if (bp->GetType()==BKPNT_MEMORY_LINEAR) address = bp->GetOffset();
+				if (bp->GetType()==BKPNT_MEMORY_LINEAR) {
+					// A linear address only means something while paging is on;
+					// in real mode the same number aliases physical memory and
+					// BIOS/DOS code writes there during ordinary service calls.
+					if (!paging.enabled) continue;
+					address = bp->GetOffset();
+				}
 				else address = (Bitu)GetAddress(bp->GetSegment(),bp->GetOffset());
 				uint8_t value=0;
-				if (mem_readb_checked((PhysPt)address,&value)) return false;
+				if (mem_readb_checked((PhysPt)address,&value)) continue;
+				if (!bp->ValueKnown()) {
+					// The first readable sample is the baseline: a watchpoint
+					// created without a value, or before its page was mapped,
+					// must not fire because of its own creation.
+					bp->SetValue(value);
+					continue;
+				}
 				if (bp->GetValue() != value) {
 					// Yup, memory value changed
                     if (bp->GetType()==BKPNT_MEMORY_FREEZE){
@@ -1207,6 +1222,11 @@ bool DEBUG_AgentCreateMemoryBreakpoint(uint16_t seg,
 	else if (linear)
 		breakpoint->SetType(BKPNT_MEMORY_LINEAR);
 	breakpoint->SetValue(value);
+	// AddMemBreakpoint hands back an *inactive* breakpoint, and the debugger's
+	// RUN does not activate the list, so a memory watchpoint created through
+	// the agent would never be polled. Activate here, where the watchpoint is
+	// actually meant to take effect.
+	CBreakpoint::ActivateBreakpoints();
 	*handle = reinterpret_cast<uintptr_t>(breakpoint);
 	return true;
 #else
@@ -5422,6 +5442,20 @@ void DEBUG_Enable_Handler(bool pressed) {
 # else
 	    LOG_MSG("Debugger is not available unless you start DOSBox-X from a terminal");
 # endif
+	    /* Headless driving: the fork is steered by the agent and the
+	     * debugger control channel, which need a stopped guest and no
+	     * terminal. Enter the stop state without the ncurses UI; the draw
+	     * calls all bail out when the windows were never created. */
+	    CPU_CycleLeft += CPU_Cycles;
+	    CPU_Cycles = 0;
+	    debugging = true;
+	    debug_running = false;
+	    runnormal = false;
+	    check_rescroll = false;
+	    DOSBOX_SetLoop(&DEBUG_Loop);
+#if defined(C_DOSBOX_AGENT)
+	    dosbox_agent::AGENT_NotifyDebuggerStopped(SegValue(cs), reg_eip);
+#endif
 	    return;
     }
 #endif
@@ -5981,6 +6015,220 @@ static void LogCPUInfo(void) {
 	}
 
     DEBUG_EndPagedContent();
+}
+
+namespace {
+struct DbgTraceEntry {
+	uint16_t cs; uint32_t eip;
+	uint32_t eax, ebx, ecx, edx, esi, edi, ebp, esp;
+};
+constexpr unsigned kDbgTraceMax = 20000;
+DbgTraceEntry dbg_trace[kDbgTraceMax];
+unsigned dbg_trace_pos = 0;
+unsigned dbg_trace_count = 0;
+bool dbg_trace_on = false;
+bool dbg_trace_init = false;
+bool dbg_trace_dumped = false;
+}
+
+/* Record one instruction into the traceback ring. Cheap no-op unless
+ * DOSBOX_TRACE is set in the environment. */
+void DEBUG_TraceStep(void) {
+	if (!dbg_trace_init) {
+		dbg_trace_on = getenv("DOSBOX_TRACE") != NULL;
+		dbg_trace_init = true;
+	}
+	if (!dbg_trace_on) return;
+	DbgTraceEntry& e = dbg_trace[dbg_trace_pos];
+	e.cs = (uint16_t)SegValue(cs);
+	e.eip = reg_eip;
+	e.eax = reg_eax; e.ebx = reg_ebx; e.ecx = reg_ecx; e.edx = reg_edx;
+	e.esi = reg_esi; e.edi = reg_edi; e.ebp = reg_ebp; e.esp = reg_esp;
+	dbg_trace_pos = (dbg_trace_pos + 1) % kDbgTraceMax;
+	if (dbg_trace_count < kDbgTraceMax) dbg_trace_count++;
+}
+
+/* Write the ring out once. The last line is the instruction that triggered it,
+ * so the tail of the file is the call chain leading up to that point. */
+void DEBUG_TraceDump(const char* why) {
+	if (dbg_trace_dumped || dbg_trace_count == 0) return;
+	dbg_trace_dumped = true;
+	const char* path = getenv("DOSBOX_TRACE_FILE");
+	if (path == NULL) path = "/tmp/opencode/TRACE.TXT";
+	FILE* f = fopen(path, "w");
+	if (f == NULL) return;
+	/* Keep the file small on request: DOSBOX_TRACE_TAIL=N writes only the
+	 * last N instructions (default: everything retained, 20 000 entries ≈
+	 * 2.2 MB). The tail is where the event and its call chain are, so a few
+	 * hundred lines are usually all that is needed. */
+	unsigned want = dbg_trace_count;
+	const char* tail = getenv("DOSBOX_TRACE_TAIL");
+	if (tail != NULL) {
+		const long n = strtol(tail, NULL, 0);
+		if (n > 0 && (unsigned)n < want) want = (unsigned)n;
+	}
+	fprintf(f, "# %s  entries=%u written=%u\n", why, dbg_trace_count, want);
+	const unsigned skip = dbg_trace_count - want;
+	const unsigned start =
+	    (dbg_trace_pos + kDbgTraceMax - dbg_trace_count + skip) % kDbgTraceMax;
+	for (unsigned i = 0; i < want; i++) {
+		const DbgTraceEntry& e = dbg_trace[(start + i) % kDbgTraceMax];
+		fprintf(f,
+		        "%04X:%08X eax=%08X ebx=%08X ecx=%08X edx=%08X "
+		        "esi=%08X edi=%08X ebp=%08X esp=%08X\n",
+		        e.cs, e.eip, e.eax, e.ebx, e.ecx, e.edx,
+		        e.esi, e.edi, e.ebp, e.esp);
+	}
+	fclose(f);
+}
+
+bool DEBUG_FastBreakpointCheck(void) {
+	/* BPoints is private; CheckBreakpoint is public and copes with an empty
+	 * list, so no guard is needed here. */
+	const bool hit = CBreakpoint::CheckBreakpoint(SegValue(cs), reg_eip);
+	if (hit) DEBUG_TraceDump("breakpoint");
+	return hit;
+}
+
+bool DEBUG_WatchValue(void) {
+	// --- value watch -------------------------------------------------------
+	// Report the first instruction at each CS:EIP where a general register
+	// holds a value in [DOSBOX_WATCHLO, DOSBOX_WATCHHI]. This answers "who
+	// materialises this address?" in a run where a full instruction log would
+	// be gigabytes and would stop long before the interesting code.
+	{
+		static uint32_t watch_lo = 0, watch_hi = 0;
+		static uint32_t watch_mask = 0xFFFFFFFFu;
+		static bool watch_init = false;
+		static uint32_t watch_seen[65536];
+		static unsigned watch_seen_count = 0;
+		if (!watch_init) {
+			const char *lo = getenv("DOSBOX_WATCHLO");
+			const char *hi = getenv("DOSBOX_WATCHHI");
+			const char *mask = getenv("DOSBOX_WATCH_MASK");
+			if (lo != NULL) watch_lo = (uint32_t)strtoul(lo, NULL, 0);
+			watch_hi = hi != NULL ? (uint32_t)strtoul(hi, NULL, 0) : watch_lo;
+			watch_mask = mask != NULL ? (uint32_t)strtoul(mask, NULL, 0)
+			                          : 0xFFFFFFFFu;
+			watch_init = true;
+		}
+		/* Real-mode/BIOS code sweeps the image with rep movs, which drags a
+		 * watched address through EDI and produces convincing false hits.
+		 * DOSBOX_WATCH_SEG_MIN=0x20 restricts the watch to the game's
+		 * protected-mode segments. */
+		static uint32_t watch_seg_min = 0;
+		static bool watch_pm_only = false;
+		static bool watch_seg_init = false;
+		if (!watch_seg_init) {
+			const char* seg = getenv("DOSBOX_WATCH_SEG_MIN");
+			if (seg != NULL) watch_seg_min = (uint32_t)strtoul(seg, NULL, 0);
+			watch_pm_only = getenv("DOSBOX_WATCH_PM") != NULL;
+			watch_seg_init = true;
+		}
+		/* Filtering on a selector number is wrong: DOS/4GW code selectors
+		 * include small values (0x17, 0x1F) as well as 0x2B. Protected mode is
+		 * the property that actually separates game code from BIOS/DOS. */
+		const bool seg_ok = (!watch_pm_only || cpu.pmode) &&
+		                    SegValue(cs) >= watch_seg_min;
+		if (watch_lo != 0 && watch_hi >= watch_lo && seg_ok) {
+			const uint32_t vals[7] = { reg_eax, reg_ebx, reg_ecx, reg_edx,
+			                           reg_esi, reg_edi, reg_ebp };
+			for (int i = 0; i < 7; i++) {
+				/* A mask lets a relocated address match: the loader may add
+				 * its own base to a data offset we identified in one image. */
+				const bool m_ok =
+				    (vals[i] & watch_mask) >= (watch_lo & watch_mask) &&
+				    (vals[i] & watch_mask) <= (watch_hi & watch_mask);
+				if (!m_ok) continue;
+				const uint32_t key = ((uint32_t)SegValue(cs) << 16) ^ reg_eip;
+				bool seen = false;
+				for (unsigned k = 0; k < watch_seen_count; k++)
+					if (watch_seen[k] == key) { seen = true; break; }
+				if (!seen && watch_seen_count < 65536) {
+					watch_seen[watch_seen_count++] = key;
+					fprintf(stderr, "WATCH cs=%04X eip=%08X reg=%d val=%08X\n",
+					        (unsigned)SegValue(cs), (unsigned)reg_eip, i,
+					        (unsigned)vals[i]);
+					fflush(stderr);
+					DEBUG_TraceDump("watch-register");
+				}
+				break;
+			}
+		}
+		// `push imm32` (0x68) and `mov r32, imm32` (0xB8..0xBF) never place the
+		// value in a general register before it is used, so check the encoded
+		// immediate as well. One byte read per instruction, plus one dword for
+		// the two opcode classes that carry an immediate.
+		if (watch_lo != 0 && seg_ok && getenv("DOSBOX_WATCH_BYTES") != NULL) {
+			/* Scan the first 10 encoded bytes for any 4-byte window that
+			 * matches. This catches disp32 operands, not just 68/B8..BF
+			 * immediates, and is the only way to see `mov reg,[x*4+disp32]`. */
+			uint8_t code[10];
+			PhysPt at = SegPhys(cs) + reg_eip;
+			bool got = true;
+			for (unsigned k = 0; k < 10; k++)
+				if (mem_readb_checked(at + k, &code[k])) { got = false; break; }
+			if (got) {
+				for (unsigned k = 0; k + 4 <= 10; k++) {
+					uint32_t v = (uint32_t)code[k] | ((uint32_t)code[k+1] << 8) |
+					             ((uint32_t)code[k+2] << 16) |
+					             ((uint32_t)code[k+3] << 24);
+					if ((v & watch_mask) < (watch_lo & watch_mask) ||
+					    (v & watch_mask) > (watch_hi & watch_mask))
+						continue;
+					const uint32_t key = 0x40000000u ^
+					                     ((uint32_t)SegValue(cs) << 16) ^ reg_eip;
+					bool seen = false;
+					for (unsigned q = 0; q < watch_seen_count; q++)
+						if (watch_seen[q] == key) { seen = true; break; }
+					if (!seen && watch_seen_count < 65536) {
+						watch_seen[watch_seen_count++] = key;
+						fprintf(stderr, "WATCHB cs=%04X eip=%08X off=%u val=%08X\n",
+						        (unsigned)SegValue(cs), (unsigned)reg_eip, k,
+						        (unsigned)v);
+						fflush(stderr);
+						DEBUG_TraceDump("watch-bytes");
+					}
+					break;
+				}
+			}
+		}
+		if (watch_lo != 0 && seg_ok) {
+			/* Skip instruction prefixes: `66 68 imm32` is a 32-bit push in a
+			 * 16-bit segment, and the opcode is not at EIP. */
+			uint8_t opcode = 0;
+			PhysPt at = SegPhys(cs) + reg_eip;
+			unsigned skip = 0;
+			uint8_t b = 0;
+			while (skip < 4 && !mem_readb_checked(at + skip, &b) &&
+			       (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 ||
+			        b == 0xF3 || b == 0x2E || b == 0x36 || b == 0x3E ||
+			        b == 0x26 || b == 0x64 || b == 0x65))
+				skip++;
+			if (!mem_readb_checked(at + skip, &opcode) &&
+			    (opcode == 0x68 || (opcode >= 0xB8 && opcode <= 0xBF))) {
+				uint32_t imm = 0;
+				if (!mem_readd_checked(at + skip + 1, &imm) &&
+				    (imm & watch_mask) >= (watch_lo & watch_mask) &&
+				    (imm & watch_mask) <= (watch_hi & watch_mask)) {
+					const uint32_t key = 0x80000000u ^
+					                     ((uint32_t)SegValue(cs) << 16) ^ reg_eip;
+					bool seen = false;
+					for (unsigned k = 0; k < watch_seen_count; k++)
+						if (watch_seen[k] == key) { seen = true; break; }
+					if (!seen && watch_seen_count < 65536) {
+						watch_seen[watch_seen_count++] = key;
+						fprintf(stderr, "WATCHI cs=%04X eip=%08X op=%02X val=%08X\n",
+						        (unsigned)SegValue(cs), (unsigned)reg_eip,
+						        (unsigned)opcode, (unsigned)imm);
+						fflush(stderr);
+						DEBUG_TraceDump("watch-immediate");
+					}
+				}
+			}
+		}
+	}
+	return false;
 }
 
 #if C_HEAVY_DEBUG
@@ -6663,6 +6911,7 @@ void DEBUG_HeavyWriteLogInstruction(void) {
 }
 
 bool DEBUG_HeavyIsBreakpoint(void) {
+	// ----------------------------------------------------------------------
 #if defined(C_DOSBOX_AGENT)
 	const bool agent_trace_was_active = agent_trace_active;
     if (agent_trace_active) {

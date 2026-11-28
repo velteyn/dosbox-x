@@ -86,7 +86,15 @@ std::mutex g_queue_mutex;
 std::condition_variable g_queue_cv;
 std::deque<std::shared_ptr<PendingCommand> > g_queue;
 
-bool RunOnEmulationThread(const std::function<void()> &fn, int timeout_ms)
+/* Outcome of asking the emulation thread to do something.
+ *
+ * `cancelled` matters: a request that times out must not stay queued, because
+ * MCP_Poll() would happily run it seconds later - that is how a stale key press
+ * ends up landing in the middle of campaign generation. */
+enum class QueueResult { ok, cancelled, timeout };
+
+QueueResult RunOnEmulationThreadEx(const std::function<void()> &fn,
+                                   int timeout_ms)
 {
     std::shared_ptr<PendingCommand> command(new PendingCommand());
     command->run = fn;
@@ -95,8 +103,31 @@ bool RunOnEmulationThread(const std::function<void()> &fn, int timeout_ms)
         g_queue.push_back(command);
     }
     std::unique_lock<std::mutex> lock(g_queue_mutex);
-    return g_queue_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                               [&command]() { return command->done.load(); });
+    if (g_queue_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                            [&command]() { return command->done.load(); }))
+        return QueueResult::ok;
+
+    /* Not started yet? Withdraw it so it never runs. MCP_Poll() swaps the
+     * queue out under this same mutex, so either we erase it here or it is
+     * already on its way to the emulation thread. */
+    for (std::deque<std::shared_ptr<PendingCommand> >::iterator it =
+             g_queue.begin();
+         it != g_queue.end(); ++it) {
+        if (*it == command) {
+            g_queue.erase(it);
+            return QueueResult::cancelled;
+        }
+    }
+    /* Already handed over: wait longer rather than abandon a half-done move. */
+    if (g_queue_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms * 4),
+                            [&command]() { return command->done.load(); }))
+        return QueueResult::ok;
+    return QueueResult::timeout;
+}
+
+bool RunOnEmulationThread(const std::function<void()> &fn, int timeout_ms)
+{
+    return RunOnEmulationThreadEx(fn, timeout_ms) == QueueResult::ok;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -235,6 +266,28 @@ std::string Trim(const std::string &value)
 
 /* Accept the names a person or an MCP client is likely to use and translate
  * them to the mapper's key_<name> events. */
+bool KeyAliasKnown(const std::string &name)
+{
+    static const char *aliases[] = {
+        "return", "enter", "escape", "esc", "backspace", "bksp", "space",
+        "spacebar", "tab", "up", "down", "left", "right", "home", "end",
+        "insert", "ins", "delete", "del", "pageup", "pgup", "pagedown",
+        "pgdn", "minus", "plus", "equals", "comma", "period", "dot", "slash",
+        "semicolon", "quote", "backslash", "lbracket", "rbracket", "grave"};
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i)
+        if (name == aliases[i]) return true;
+    /* Single letters, digits and the ctrl/shift/alt modifiers are accepted by
+     * MAPPER_InjectKey directly. */
+    if (name.size() == 1) {
+        const char c = name[0];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' ||
+            c == '-' || c == '=' || c == ',' || c == '.' || c == '/')
+            return true;
+    }
+    return name == "ctrl" || name == "control" || name == "shift" ||
+           name == "alt";
+}
+
 const char *KeyAlias(const std::string &name)
 {
     static const struct { const char *alias; const char *event; } table[] = {
@@ -267,15 +320,27 @@ bool InjectKeyEvent(const std::string &name, bool pressed)
     const std::string event = name;
     RunOnEmulationThread([&ok, &event, pressed]() {
         ok = MAPPER_InjectKey(event.c_str(), pressed);
-    }, 2000);
+    }, 10000);
     return ok;
 }
 
+/* Press, hold long enough for the guest to scan the key, release, then stay
+ * idle so the guest sees a quiescent keyboard. A press without a matching
+ * release leaves the key logically down and the menu ignores everything after
+ * it, which is exactly the failure we were chasing. */
 bool InjectKeyPress(const std::string &name, int hold_ms)
 {
     if (!InjectKeyEvent(name, true)) return false;
-    if (hold_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
-    InjectKeyEvent(name, false);
+    if (hold_ms > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+    bool released = false;
+    for (int attempt = 0; attempt < 3 && !released; ++attempt) {
+        released = InjectKeyEvent(name, false);
+        if (!released)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (!released) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
     return true;
 }
 
@@ -467,7 +532,7 @@ bool CaptureScreenshot(const std::string &path, int timeout_ms,
     RunOnEmulationThread([&armed, &path]() {
         armed = CAPTURE_RequestScreenShot(path.c_str());
         if (armed) GFX_ForceRedrawScreen();
-    }, 2000);
+    }, 10000);
     if (!armed) return false;
     if (!CAPTURE_WaitScreenShot(timeout_ms)) return false;
 
@@ -789,19 +854,33 @@ ToolOutcome RunTool(const std::string &name, const JsonValue &args,
         for (size_t i = 0; i < parts.size(); ++i)
             parts[i] = Lowercase(Trim(parts[i]));
 
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (!KeyAliasKnown(parts[i])) {
+                out.error = true;
+                out.payload.object["error"] = Str("unknown key: " + parts[i]);
+                return out;
+            }
+        }
+
         bool ok = true;
         for (size_t i = 0; i + 1 < parts.size(); ++i)
             ok = InjectKeyEvent(KeyAlias(parts[i]), true) && ok;
-        ok = InjectKeyPress(KeyAlias(parts.back()), 30) && ok;
+        /* 80 ms hold: the guest scans the keyboard once per frame, and a
+         * 30 ms press could be missed entirely on a busy frame. */
+        const int hold_ms = 80;
+        ok = InjectKeyPress(KeyAlias(parts.back()), hold_ms) && ok;
         for (size_t i = parts.size() - 1; i-- > 0; )
-            InjectKeyEvent(KeyAlias(parts[i]), false);
+            ok = InjectKeyEvent(KeyAlias(parts[i]), false) && ok;
 
         if (!ok) {
             out.error = true;
-            out.payload.object["error"] = Str("no such key binding: " + combo);
+            out.payload.object["error"] =
+                Str("keyboard injection timed out for: " + combo);
             return out;
         }
         out.payload.object["sent"] = Str(combo);
+        out.payload.object["hold_ms"] = Num(hold_ms);
+        out.payload.object["released"] = Boolean(true);
         return out;
     }
 

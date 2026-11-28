@@ -75,5 +75,9 @@ extern Bitu debugCallback;
 
 #ifdef C_HEAVY_DEBUG
 bool DEBUG_HeavyIsBreakpoint(void);
+
+/* Value watch used by the emulation core: reports CS:EIP once per distinct
+ * instruction whose register or immediate falls in DOSBOX_WATCHLO..HIGH. */
+bool DEBUG_WatchValue(void);
 void DEBUG_HeavyWriteLogInstruction(void);
 #endif

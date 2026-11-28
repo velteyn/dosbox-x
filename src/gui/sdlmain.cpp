@@ -32,6 +32,11 @@
 # endif
 #endif
 
+/* config.h must come first: this guard tests C_DOSBOX_AGENT, which only
+ * config.h defines.  Without it the headers are skipped here but the uses
+ * below (also guarded) are still compiled, which is a hard error. */
+#include "config.h"
+
 #if defined(C_DOSBOX_AGENT)
 #include "agent/agent_bridge.h"
 #include "agent/agent_server.h"

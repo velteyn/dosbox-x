@@ -1,3 +1,6 @@
+#if defined(HAVE_CONFIG_H)
+#include "config.h"
+#endif
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "agent/agent_bridge.h"
 

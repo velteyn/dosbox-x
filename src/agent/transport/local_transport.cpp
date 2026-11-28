@@ -1,3 +1,6 @@
+#if defined(HAVE_CONFIG_H)
+#include "config.h"
+#endif
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "rpc_transport.h"
 
@@ -11,6 +14,12 @@
 #include <windows.h>
 #include <sddl.h>
 #pragma comment(lib, "Advapi32.lib")
+#else
+#include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #endif
 
 namespace dosbox_agent {
@@ -291,6 +300,9 @@ private:
 
 class UnixSocketTransport final : public IRpcTransport {
 public:
+    UnixSocketTransport() : impl(new Impl()) {}
+    ~UnixSocketTransport() override { Stop(); }
+
     const char* Name() const override { return "unix_socket"; }
 
     bool ValidateConfiguration(const AgentConfig& config,
@@ -304,16 +316,144 @@ public:
         return true;
     }
 
-    bool Start(const AgentConfig&,
-               RequestHandler,
+    bool Start(const AgentConfig& config,
+               RequestHandler handler,
                std::string* error) override
     {
-        if (error != NULL)
-            *error = "Unix socket transport is outside the Windows v1 scope";
-        return false;
+        impl->config = config;
+        impl->handler = handler;
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            if (error != NULL) *error = std::string("socket() failed: ") + ::strerror(errno);
+            return false;
+        }
+        ::unlink(config.endpoint.c_str());
+        sockaddr_un address;
+        ::memset(&address, 0, sizeof(address));
+        address.sun_family = AF_UNIX;
+        ::strncpy(address.sun_path, config.endpoint.c_str(), sizeof(address.sun_path) - 1);
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+            if (error != NULL) *error = std::string("bind() failed: ") + ::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+        if (::listen(fd, 4) != 0) {
+            if (error != NULL) *error = std::string("listen() failed: ") + ::strerror(errno);
+            ::close(fd);
+            ::unlink(config.endpoint.c_str());
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            impl->listen_fd = fd;
+            impl->stopping = false;
+        }
+        impl->listener = std::thread([this]() { AcceptLoop(); });
+        return true;
     }
 
-    void Stop() override {}
+    void Stop() override
+    {
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            if (impl->stopping) return;
+            impl->stopping = true;
+            if (impl->listen_fd >= 0) {
+                ::shutdown(impl->listen_fd, SHUT_RDWR);
+                ::close(impl->listen_fd);
+                impl->listen_fd = -1;
+            }
+            for (std::size_t i = 0; i < impl->clients.size(); ++i)
+                ::shutdown(impl->clients[i], SHUT_RDWR);
+        }
+        if (impl->listener.joinable()) impl->listener.join();
+        for (std::size_t i = 0; i < impl->workers.size(); ++i)
+            if (impl->workers[i].joinable()) impl->workers[i].join();
+        impl->workers.clear();
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            for (std::size_t i = 0; i < impl->clients.size(); ++i) ::close(impl->clients[i]);
+            impl->clients.clear();
+        }
+        if (!impl->config.endpoint.empty()) ::unlink(impl->config.endpoint.c_str());
+    }
+
+private:
+    struct Impl {
+        std::mutex mutex;
+        AgentConfig config;
+        RequestHandler handler;
+        std::thread listener;
+        std::vector<std::thread> workers;
+        std::vector<int> clients;
+        int listen_fd = -1;
+        bool stopping = false;
+    };
+    std::unique_ptr<Impl> impl;
+
+    static bool WriteAll(const int fd, const std::string& message)
+    {
+        std::size_t offset = 0;
+        while (offset < message.size()) {
+            const ssize_t written = ::send(fd, message.data() + offset, message.size() - offset, MSG_NOSIGNAL);
+            if (written <= 0) return false;
+            offset += static_cast<std::size_t>(written);
+        }
+        return true;
+    }
+
+    void AcceptLoop()
+    {
+        for (;;) {
+            int fd = -1;
+            {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                if (impl->stopping) return;
+                fd = impl->listen_fd;
+            }
+            const int client = ::accept(fd, NULL, NULL);
+            if (client < 0) {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                if (impl->stopping) return;
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                impl->clients.push_back(client);
+            }
+            impl->workers.emplace_back([this, client]() { ServeClient(client); });
+        }
+    }
+
+    void ServeClient(const int fd)
+    {
+        std::string pending;
+        char buffer[4096];
+        for (;;) {
+            const ssize_t got = ::recv(fd, buffer, sizeof(buffer), 0);
+            if (got <= 0) return;
+            pending.append(buffer, static_cast<std::size_t>(got));
+            for (;;) {
+                const std::string::size_type line_end = pending.find('\n');
+                if (line_end == std::string::npos) {
+                    if (pending.size() > impl->config.max_message_bytes) {
+                        WriteAll(fd, impl->handler(std::string(impl->config.max_message_bytes + 1, 'x')) + "\n");
+                        return;
+                    }
+                    break;
+                }
+                std::string request = pending.substr(0, line_end);
+                pending.erase(0, line_end + 1);
+                if (!request.empty() && request[request.size() - 1] == '\r')
+                    request.erase(request.size() - 1);
+                if (request.size() > impl->config.max_message_bytes) {
+                    WriteAll(fd, impl->handler(std::string(impl->config.max_message_bytes + 1, 'x')) + "\n");
+                    return;
+                }
+                if (!WriteAll(fd, impl->handler(request) + "\n")) return;
+            }
+        }
+    }
 };
 
 } // namespace

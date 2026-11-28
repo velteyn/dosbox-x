@@ -1,3 +1,6 @@
+#if defined(HAVE_CONFIG_H)
+#include "config.h"
+#endif
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "dosbox.h"
 #include "agent/debugger_adapter.h"
@@ -10,6 +13,7 @@
 #include "mem.h"
 #include "paging.h"
 #include "shell.h"
+#include "logging.h"
 
 extern bool ParseCommand(char* str);
 extern char appname[];
@@ -260,21 +264,24 @@ bool DebuggerAdapter::Pause(std::string* error) const
 
 #if C_DEBUG
     DEBUG_EnableDebugger();
+    // DEBUG_EnableDebugger only enters the debugger UI when it was not already
+    // active, and the UI entry is what notifies the agent. Notify here as well
+    // so a pause always reaches the session, whichever path stopped the CPU.
+    AGENT_NotifyDebuggerStopped(SegValue(cs), reg_eip);
     return true;
 #else
     return false;
 #endif
 }
 
-bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
-                                         const std::vector<std::string>& arguments,
-                                         const std::string& workdir,
-                                         std::string* error) const
+bool DebuggerAdapter::PrepareTarget(const std::string& workdir,
+                                     std::string* error) const
 {
     if (!RequireAvailable(error) || !RequireEmulationThread(error))
         return false;
 
 #if C_DEBUG
+    LOG_MSG("AGENT start: entered, shell ready");
     if (!IsShellReady()) {
         if (error != NULL)
             *error = "DOS shell is not ready";
@@ -287,6 +294,42 @@ bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
         return false;
     }
 
+    // The agent accepts one immutable, process-level C: mount. Re-running MOUNT
+    // for every session is not idempotent: the DOS command reports an existing
+    // drive through its normal output path and can leave a stale DOS error code.
+    LOG_MSG("AGENT start: validated, mount state %s", Drives[2] == NULL ? "needed" : "present");
+    if (Drives[2] == NULL) {
+        std::string mount_command = "MOUNT C \"" + workdir + "\"";
+        first_shell->DoCommand(&mount_command[0]);
+        if (Drives[2] == NULL) {
+            if (error != NULL)
+                *error = "Configured C drive mount did not become active";
+            return false;
+        }
+    }
+    LOG_MSG("AGENT start: mount done, setting drive");
+    if (!DOS_SetDrive(2)) {
+        if (error != NULL)
+            *error = "Configured C drive is unavailable";
+        return false;
+    }
+    LOG_MSG("AGENT start: drive set");
+    return true;
+#else
+    (void)workdir;
+    return false;
+#endif
+}
+
+bool DebuggerAdapter::LaunchTarget(const std::string& command,
+                                   const std::vector<std::string>& arguments,
+                                   const bool debug_entry,
+                                   std::string* error) const
+{
+    if (!RequireAvailable(error) || !RequireEmulationThread(error))
+        return false;
+
+#if C_DEBUG
     const auto is_dos_token = [](const std::string& value) {
         if (value.empty())
             return false;
@@ -310,29 +353,17 @@ bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
         }
     }
 
-    // The agent accepts one immutable, process-level C: mount. Re-running MOUNT
-    // for every session is not idempotent: the DOS command reports an existing
-    // drive through its normal output path and can leave a stale DOS error code.
-    if (Drives[2] == NULL) {
-        std::string mount_command = "MOUNT C \"" + workdir + "\"";
-        first_shell->DoCommand(&mount_command[0]);
-        if (Drives[2] == NULL) {
-            if (error != NULL)
-                *error = "Configured C drive mount did not become active";
-            return false;
-        }
-    }
-    if (!DOS_SetDrive(2)) {
-        if (error != NULL)
-            *error = "Configured C drive is unavailable";
-        return false;
-    }
-
-    std::string debugbox_command = "DEBUGBOX " + command;
+    // `DEBUGBOX` stops at the target's entry point, which a DOS-extender stub
+    // never reports (EF2000.EXE hands control to DOS/4GW). Without it the
+    // target runs directly, and for a DOS program this call only returns when
+    // the target exits -- the session is declared running before it is made.
+    std::string launch_command = (debug_entry ? "DEBUGBOX " : "") + command;
     for (std::vector<std::string>::const_iterator it = arguments.begin(); it != arguments.end(); ++it)
-        debugbox_command += " " + *it;
+        launch_command += " " + *it;
     dos.errorcode = 0;
-    first_shell->DoCommand(&debugbox_command[0]);
+    LOG_MSG("AGENT start: running '%s'", launch_command.c_str());
+    first_shell->DoCommand(&launch_command[0]);
+    LOG_MSG("AGENT start: DoCommand returned, errorcode %d", (int)dos.errorcode);
     if (dos.errorcode != 0) {
         if (error != NULL)
             *error = "DOS target launch failed with error " + std::to_string(dos.errorcode);
@@ -342,9 +373,19 @@ bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
 #else
     (void)command;
     (void)arguments;
-    (void)workdir;
+    (void)debug_entry;
     return false;
 #endif
+}
+
+bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
+                                         const std::vector<std::string>& arguments,
+                                         const std::string& workdir,
+                                         std::string* error) const
+{
+    if (!PrepareTarget(workdir, error))
+        return false;
+    return LaunchTarget(command, arguments, true, error);
 }
 
 bool DebuggerAdapter::GetRegisters(RegisterSnapshot* registers, std::string* error) const

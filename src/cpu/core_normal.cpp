@@ -178,8 +178,23 @@ Bits CPU_Core_Normal_Run(void) {
 		BaseSS=SegBase(ss);
 		core.base_val_ds=ds;
 #if C_DEBUG
+/* Declared here as well: include/debug.h guards its contents with C_DEBUG, and
+ * this translation unit may see that header before config.h defines it. */
+extern bool DEBUG_WatchValue(void);
+extern bool DEBUG_FastBreakpointCheck(void);
+extern void DEBUG_TraceStep(void);
 #if C_HEAVY_DEBUG
 		if (DEBUG_HeavyIsBreakpoint()) {
+			FillFlags();
+			return (Bits)debugCallback;
+		}
+#else
+		DEBUG_TraceStep();
+		DEBUG_WatchValue();
+		/* Breakpoints are normally checked only in the heavy build
+		 * (DEBUG_HeavyIsBreakpoint). Mirror that check here so a fast debug
+		 * build can stop on BP without paying the heavy per-instruction cost. */
+		if (DEBUG_FastBreakpointCheck()) {
 			FillFlags();
 			return (Bits)debugCallback;
 		}

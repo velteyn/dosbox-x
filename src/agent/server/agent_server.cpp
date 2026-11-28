@@ -1,3 +1,6 @@
+#if defined(HAVE_CONFIG_H)
+#include "config.h"
+#endif
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "agent/agent_server.h"
 
@@ -546,6 +549,7 @@ public:
     struct Session {
         std::string id;
         std::string target_command;
+        bool debug_entry = true;   //!< false when break_at=none: no entry stop
         SessionState state = SessionState::Starting;
         std::string last_stop_kind;
         std::uint16_t last_stop_segment = 0;
@@ -607,6 +611,11 @@ public:
                                     const std::vector<std::string>& arguments,
                                     const std::string& workdir,
                                     std::string* error) const = 0;
+    virtual bool PrepareTarget(const std::string& workdir, std::string* error) const = 0;
+    virtual bool LaunchTarget(const std::string& command,
+                              const std::vector<std::string>& arguments,
+                              bool debug_entry,
+                              std::string* error) const = 0;
     virtual bool GetRegisters(RegisterSnapshot* registers, std::string* error) const = 0;
     virtual bool Step(StepMode mode, bool* continued, std::string* error) const = 0;
     virtual bool ReadMemory(const MemoryAddress& address,
@@ -661,6 +670,8 @@ public:
     AGENT_RUNTIME_FORWARD(Continue, bool Continue(std::string* error) const, (error))
     AGENT_RUNTIME_FORWARD(Pause, bool Pause(std::string* error) const, (error))
     AGENT_RUNTIME_FORWARD(StartTargetAtEntry, bool StartTargetAtEntry(const std::string& command, const std::vector<std::string>& arguments, const std::string& workdir, std::string* error) const, (command, arguments, workdir, error))
+    AGENT_RUNTIME_FORWARD(PrepareTarget, bool PrepareTarget(const std::string& workdir, std::string* error) const, (workdir, error))
+    AGENT_RUNTIME_FORWARD(LaunchTarget, bool LaunchTarget(const std::string& command, const std::vector<std::string>& arguments, bool debug_entry, std::string* error) const, (command, arguments, debug_entry, error))
     AGENT_RUNTIME_FORWARD(GetRegisters, bool GetRegisters(RegisterSnapshot* registers, std::string* error) const, (registers, error))
     AGENT_RUNTIME_FORWARD(Step, bool Step(StepMode mode, bool* continued, std::string* error) const, (mode, continued, error))
     AGENT_RUNTIME_FORWARD(ReadMemory, bool ReadMemory(const MemoryAddress& address, std::size_t length, std::vector<std::uint8_t>* data, MemoryAccessError* access_error, std::string* error) const, (address, length, data, access_error, error))
@@ -705,6 +716,17 @@ public:
                             const std::vector<std::string>&,
                             const std::string&,
                             std::string*) const override
+    {
+        AGENT_NotifyDebuggerStopped(0, 0x100);
+        return true;
+    }
+
+    bool PrepareTarget(const std::string&, std::string*) const override { return true; }
+
+    bool LaunchTarget(const std::string&,
+                      const std::vector<std::string>&,
+                      bool,
+                      std::string*) const override
     {
         AGENT_NotifyDebuggerStopped(0, 0x100);
         return true;
@@ -876,6 +898,10 @@ static JsonValue SessionResult(const AgentServer::Impl::Session& session)
     JsonValue result = Object();
     Add(&result, "session_id", String(session.id));
     Add(&result, "state_revision", Number(session.state_revision));
+    // Every session-shaped payload carries the recorded failure reason: a bare
+    // "failed" state names no cause, and the cause is what a caller needs.
+    if (!session.failure_message.empty())
+        Add(&result, "failure_message", String(session.failure_message));
     return result;
 }
 
@@ -1049,6 +1075,8 @@ static std::string SessionError(const JsonValue& id,
     if (session != NULL) {
         Add(&data, "session_id", String(session->id));
         Add(&data, "state", String(StateName(session->state)));
+        if (!session->failure_message.empty())
+            Add(&data, "failure_message", String(session->failure_message));
     }
     return AGENT_MakeJsonRpcError(id, code, message, &data);
 }
@@ -1068,8 +1096,9 @@ static bool ValidateStartParams(const JsonValue& params,
         *error = "session.start requires target.command as a non-empty string";
         return false;
     }
-    if (break_at == NULL || break_at->type != JsonType::String || break_at->text != "entry") {
-        *error = "session.start requires break_at=entry";
+    if (break_at == NULL || break_at->type != JsonType::String ||
+        (break_at->text != "entry" && break_at->text != "none")) {
+        *error = "session.start requires break_at=entry or break_at=none";
         return false;
     }
     if (mounts == NULL || mounts->type != JsonType::Array) {
@@ -1487,6 +1516,15 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
         Impl::Session& session = *impl->session;
         session.id = "ses-" + std::to_string(impl->next_session++);
         session.target_command = target_command;
+        {
+            // break_at=none: run the target without waiting for an entry stop
+            // (a DOS-extender stub never reports one). The debugger adapter
+            // reads this switch when it builds the launch command.
+            const JsonValue* break_at = parsed.params.Find("break_at");
+            const bool want_entry = break_at == NULL || break_at->text != "none";
+            session.debug_entry = want_entry;
+            ::setenv("DOSBOX_AGENT_NO_ENTRY_BP", want_entry ? "0" : "1", 1);
+        }
         session.state = Impl::SessionState::Starting;
         session.trace = TraceStore(impl->config.max_trace_events);
         session.startup_phase = "queued";
@@ -1514,13 +1552,16 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                                     active.failure_message.empty() ? "Unable to launch target" : active.failure_message,
                                     "COMMAND_REJECTED", &active);
             }
-            if (active.state != Impl::SessionState::Stopped) {
+            const bool running_ok =
+                    !active.debug_entry && active.state == Impl::SessionState::Running;
+            if (active.state != Impl::SessionState::Stopped && !running_ok) {
                 return SessionError(response_id, kErrorOperationTimeout,
                                     "Timed out waiting for target entry breakpoint", "OPERATION_TIMEOUT", &active);
             }
             JsonValue result = SessionResult(active);
-            Add(&result, "state", String("stopped"));
-            Add(&result, "stop_reason", StopReason(active));
+            Add(&result, "state", String(running_ok ? "running" : "stopped"));
+            if (!running_ok)
+                Add(&result, "stop_reason", StopReason(active));
             return AGENT_MakeJsonRpcResult(response_id, result);
         };
         if (parsed.has_id && parsed.id.type != JsonType::Null)
@@ -1623,10 +1664,12 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
         JsonValue target = Object();
         Add(&target, "command", String(session->target_command));
         Add(&result, "target", target);
-        if (session->state == Impl::SessionState::Starting) {
+        if (session->state == Impl::SessionState::Starting ||
+            session->state == Impl::SessionState::Failed) {
             JsonValue startup = Object();
             Add(&startup, "phase", String(session->startup_phase));
             Add(&startup, "entry_breakpoint_created", JsonValue::Bool(session->startup_entry_breakpoint_created));
+            Add(&startup, "retry_count", Number(session->startup_retry_count));
             Add(&result, "startup_diagnostic", startup);
         }
         if (!session->last_stop_kind.empty())
@@ -2904,8 +2947,76 @@ void AgentServer::StartTargetOnEmulationThread(const std::shared_ptr<Impl>& impl
         impl->session->startup_entry_breakpoint_created = false;
     }
 
+    // Validate and mount first: this returns quickly, so a bad workdir or a
+    // missing drive is reported before the session is declared running.
     std::string launch_error;
-    if (adapter.StartTargetAtEntry(target_command, target_arguments, workdir, &launch_error)) {
+    if (!adapter.PrepareTarget(workdir, &launch_error)) {
+        // A mount can lose the race with the shell still coming up, so treat a
+        // failed prepare as "not ready yet" and retry until the deadline
+        // instead of failing a session that would work a moment later.
+        {
+            std::lock_guard<std::mutex> command_lock(impl->mutex);
+            if (impl->stopping || !impl->session || impl->session->id != session_id ||
+                impl->session->state != Impl::SessionState::Starting)
+                return;
+            if (std::chrono::steady_clock::now() >= impl->session->startup_deadline) {
+                impl->session->state = Impl::SessionState::Failed;
+                impl->session->failure_message = launch_error;
+                impl->state_changed.notify_all();
+                return;
+            }
+            impl->session->startup_phase = "preparing";
+            ++impl->session->startup_retry_count;
+        }
+        SubmitEmulationCommandAfter(impl, 50,
+                [impl, session_id, target_command, target_arguments, workdir](const std::uint64_t) {
+            StartTargetOnEmulationThread(impl, session_id, target_command, target_arguments, workdir);
+        });
+        return;
+    }
+
+    bool debug_entry = true;
+    {
+        std::lock_guard<std::mutex> command_lock(impl->mutex);
+        if (!impl->session || impl->session->id != session_id)
+            return;
+        debug_entry = impl->session->debug_entry;
+    }
+
+    if (!debug_entry) {
+        // A DOS program's launch call does not return until the target exits,
+        // so the session is declared running first and the blocking call is
+        // handed to the queue. When it finally returns, the target has gone.
+        {
+            std::lock_guard<std::mutex> command_lock(impl->mutex);
+            if (!impl->session || impl->session->id != session_id ||
+                impl->session->state != Impl::SessionState::Starting)
+                return;
+            impl->session->startup_phase = "running";
+            impl->session->state = Impl::SessionState::Running;
+            impl->state_changed.notify_all();
+        }
+        // This already runs on the emulation thread, so launch here rather
+        // than queueing: the shell call below runs the target and returns
+        // only when it exits.
+        std::string error;
+        const bool clean = adapter.LaunchTarget(target_command, target_arguments, false, &error);
+        {
+            std::lock_guard<std::mutex> command_lock(impl->mutex);
+            if (!impl->session || impl->session->id != session_id)
+                return;
+            if (impl->session->state == Impl::SessionState::Running) {
+                impl->session->state = clean ? Impl::SessionState::Exited
+                                             : Impl::SessionState::Failed;
+                if (!clean)
+                    impl->session->failure_message = error;
+                impl->state_changed.notify_all();
+            }
+        }
+        return;
+    }
+
+    if (adapter.LaunchTarget(target_command, target_arguments, true, &launch_error)) {
         std::lock_guard<std::mutex> command_lock(impl->mutex);
         if (impl->session && impl->session->id == session_id &&
             impl->session->state == Impl::SessionState::Starting) {
