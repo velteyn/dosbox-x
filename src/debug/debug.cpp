@@ -18,6 +18,9 @@
 
 
 #include "dosbox.h"
+
+#include <cstdio>
+#include <cstdlib>
 #if C_DEBUG
 #include <cctype>
 #include <cstdint>
@@ -830,6 +833,36 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 
 		if ((bp->GetType() == BKPNT_PHYSICAL) && bp->IsActive() &&
 		    (bp->GetLocation() == GetAddress(seg, off))) {
+			// Guest-side logger. When OPENEF2000_BP_LOG names a file, a hit is
+			// appended there and execution continues instead of stopping, so a
+			// site that fires thousands of times costs no client round trips.
+			if (const char *log_path = std::getenv("OPENEF2000_BP_LOG")) {
+				static std::FILE *log_file = nullptr;
+				static bool opened = false;
+				if (!opened) {
+					opened = true;
+					log_file = std::fopen(log_path, "w");
+				}
+				if (log_file != nullptr) {
+					const uint32_t ecx_v = reg_ecx;
+					const uint32_t esp_v = reg_esp;
+					const uint32_t ret_v = mem_readd(GetAddress(SegValue(ss), esp_v));
+					char buf[8][3] = {{0}};
+					unsigned v[8];
+					for (int k = 0; k < 8; ++k) {
+						v[k] = mem_readb(GetAddress(SegValue(ds), ecx_v + k));
+						std::snprintf(buf[k], sizeof buf[k], "%02x", v[k]);
+					}
+					std::fprintf(log_file,
+					             "%04x:%08x ecx=%08x ebx=%08x esp=%08x ret=%08x "
+					             "ecx_=%s%s%s%s%s%s%s%s\n",
+					             seg, off, ecx_v, reg_ebx, esp_v, ret_v,
+					             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
+					             buf[6], buf[7]);
+					std::fflush(log_file);
+					return false;
+				}
+			}
 			// Found
 			lastTriggered = bp;
 			if (bp->GetOnce()) {
