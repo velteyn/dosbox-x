@@ -46,6 +46,13 @@ struct RegisterSnapshot {
     std::uint16_t ss = 0;
     std::uint32_t instruction_pointer = 0;
     std::uint32_t flags = 0;
+    // Page-directory base. A linear read goes through DOSBox's TLB path, which
+    // reports page_not_present for some guest pages (notably the stack); with
+    // CR3 the caller can walk the tables and read the page physically.
+    std::uint32_t cr3 = 0;
+    std::uint32_t cs_base = 0;
+    std::uint32_t ds_base = 0;
+    std::uint32_t ss_base = 0;
     std::string cpu_mode;
 };
 

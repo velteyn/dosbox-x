@@ -410,6 +410,23 @@ bool DebuggerAdapter::GetRegisters(RegisterSnapshot* registers, std::string* err
     registers->ss = SegValue(ss);
     registers->instruction_pointer = reg_eip;
     registers->flags = static_cast<std::uint32_t>(reg_flags);
+    registers->cr3 = static_cast<std::uint32_t>(paging.cr3);
+    {
+        // Segment bases come from the descriptor table, the same way the
+        // segmented reader resolves them. The stack is only addressable once
+        // its real base is known: SS is not based at the image base.
+        const auto base_of = [](const std::uint16_t selector) -> std::uint32_t {
+            if (!cpu.pmode || (reg_flags & FLAG_VM))
+                return static_cast<std::uint32_t>(selector) << 4u;
+            Descriptor descriptor;
+            if (!cpu.gdt.GetDescriptor(selector, descriptor))
+                return 0;
+            return static_cast<std::uint32_t>(descriptor.GetBase());
+        };
+        registers->cs_base = base_of(SegValue(cs));
+        registers->ds_base = base_of(SegValue(ds));
+        registers->ss_base = base_of(SegValue(ss));
+    }
     registers->cpu_mode = !cpu.pmode ? "real" : ((reg_flags & FLAG_VM) ? "v86" : "protected");
     return true;
 #else

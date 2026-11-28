@@ -1047,6 +1047,12 @@ static JsonValue RegistersResult(const RegisterSnapshot& registers,
     Add(&result, "instruction_pointer", String(Hex32(registers.instruction_pointer)));
     Add(&result, "flags", String(Hex32(registers.flags)));
     Add(&result, "cpu_mode", String(registers.cpu_mode));
+    JsonValue control = Object();
+    Add(&control, "cr3", String(Hex32(registers.cr3)));
+    Add(&control, "cs_base", String(Hex32(registers.cs_base)));
+    Add(&control, "ds_base", String(Hex32(registers.ds_base)));
+    Add(&control, "ss_base", String(Hex32(registers.ss_base)));
+    Add(&result, "control", control);
     return result;
 }
 
