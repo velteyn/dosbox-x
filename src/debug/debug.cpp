@@ -847,6 +847,7 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 					const uint32_t ecx_v = reg_ecx;
 					const uint32_t esp_v = reg_esp;
 					const uint32_t ret_v = mem_readd(GetAddress(SegValue(ss), esp_v));
+					const uint32_t rng_v = mem_readd(GetAddress(SegValue(ds), 0x0a295c));
 					char buf[64][3] = {{0}};
 					unsigned v[64];
 					for (int k = 0; k < 64; ++k) {
@@ -855,13 +856,13 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 					}
 					std::fprintf(log_file,
 					             "%04x:%08x eax=%08x ebx=%08x ecx=%08x edx=%08x "
-					             "esi=%08x edi=%08x ebp=%08x esp=%08x ret=%08x "
+					             "esi=%08x edi=%08x ebp=%08x esp=%08x ret=%08x rng=%08x "
 					             "ecx64=%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s"
 					             "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s"
 					             "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s"
 					             "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
 					             seg, off, reg_eax, reg_ebx, ecx_v, reg_edx,
-					             reg_esi, reg_edi, reg_ebp, esp_v, ret_v,
+					             reg_esi, reg_edi, reg_ebp, esp_v, ret_v, rng_v,
 					             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
 					             buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
 					             buf[12], buf[13], buf[14], buf[15], buf[16], buf[17],
