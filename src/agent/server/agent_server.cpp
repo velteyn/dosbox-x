@@ -444,6 +444,7 @@ static bool IsKnownMethod(const std::string& method)
 {
     return method == "agent.capabilities" ||
            method == "session.start" ||
+           method == "session.attach" ||
            method == "session.status" ||
            method == "session.stop" ||
            method == "execution.continue" ||
@@ -1465,6 +1466,33 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
         return Error(parsed.id, kErrorCapabilityUnavailable,
                      "CPU trace requires a C_HEAVY_DEBUG build", "CAPABILITY_UNAVAILABLE");
 #endif
+    }
+
+    if (parsed.method == "session.attach") {
+        // Attach to a DOS program that is already running (started by the
+        // configuration's autoexec instead of by session.start). The agent
+        // only needs a session record: registers, breakpoints and
+        // pause/continue all travel over the emulation-thread bridge, which
+        // does not care how the program was launched. Idempotent, so a client
+        // can attach after every reconnect.
+        if (!parsed.params.object.empty()) {
+            const JsonValue* target = parsed.params.Find("target");
+            if (target != NULL && !target->object.empty())
+                return InvalidParams(parsed.id,
+                                     "session.attach does not accept a target");
+        }
+        if (!impl->session) {
+            std::unique_ptr<Impl::Session> attached(new Impl::Session());
+            attached->id = "ses-" + std::to_string(impl->next_session++);
+            attached->debug_entry = false;
+            attached->state = Impl::SessionState::Running;
+            attached->state_revision = 1;
+            attached->startup_phase = "attached";
+            impl->session = std::move(attached);
+        }
+        JsonValue attached_result = SessionResult(*impl->session);
+        Add(&attached_result, "state", String(StateName(impl->session->state)));
+        return AGENT_MakeJsonRpcResult(parsed.id, attached_result);
     }
 
     if (parsed.method == "session.start") {
